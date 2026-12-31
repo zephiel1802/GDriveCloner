@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import sys
+import time
 import shutil
 import queue as q_module
 import re as _re
@@ -42,6 +43,7 @@ from flask import Flask, jsonify, request, send_from_directory, Response
 from auth import google_auth
 from services.drive_service import DriveService
 from services import config as cfg
+from services import dedup
 
 app = Flask(__name__)
 
@@ -510,6 +512,7 @@ def api_clone():
     raw_source = (data.get('source_id') or '').strip()
     dest_id    = (data.get('dest_folder_id') or 'root').strip()
     auto_folder = data.get('auto_folder', False)
+    skip_same_content = bool(data.get('skip_same_content', False))
 
     if not raw_source:
         return jsonify({'error': 'source_id is required'}), 400
@@ -571,11 +574,13 @@ def api_clone():
                         target_dest_id = new_dest['id']
 
                 _record({'type': 'log', 'msg': '🚀 Bắt đầu quét & clone thư mục...'})
-                stats = ds.clone_folder_recursive(actual_id, target_dest_id, on_log, cancel_event=cancel_event)
+                stats = ds.clone_folder_recursive(actual_id, target_dest_id, on_log, cancel_event=cancel_event,
+                                                  skip_same_content=skip_same_content)
             else:
                 _record({'type': 'log', 'msg': f'📄 File nguồn: {source_name}'})
                 _record({'type': 'log', 'msg': '🚀 Bắt đầu clone file...'})
-                stats = ds.clone_file(actual_id, dest_id, source_name, on_log, cancel_event=cancel_event)
+                stats = ds.clone_file(actual_id, dest_id, source_name, on_log, cancel_event=cancel_event,
+                                      skip_same_content=skip_same_content)
 
             if cancel_event.is_set():
                 with _clone_jobs_lock:
@@ -667,6 +672,183 @@ def api_clone_status(job_id: str):
                     break
     return jsonify(resp)
 
+# ─── Duplicate Scan / Cleanup API ─────────────────────────────────────────────
+_scan_job: dict = {'status': 'idle'}
+_scan_lock = threading.Lock()
+_scan_data: dict = {}  # full groups of the last scan, used for deletion
+_delete_job: dict = {'status': 'idle'}
+_delete_cancel = threading.Event()
+
+
+@app.route('/api/dedup/scan', methods=['POST'])
+def api_dedup_scan():
+    ds = _get_ds()
+    if not ds:
+        return jsonify({'error': 'Not authenticated'}), 401
+    data = request.get_json() or {}
+    folder_id = (data.get('folder_id') or 'root').strip()
+    folder_name = (data.get('folder_name') or 'My Drive').strip()
+
+    with _scan_lock:
+        if _scan_job['status'] == 'running':
+            return jsonify({'error': 'Đang có một lượt quét khác'}), 409
+        if _delete_job['status'] == 'running':
+            return jsonify({'error': 'Đang xóa, chờ xong rồi quét lại'}), 423
+        _scan_data.clear()
+        _scan_job.clear()
+        _scan_job.update(status='running', loaded=0)
+
+    def run():
+        try:
+            # separate client: googleapiclient connections are not thread-safe
+            scanner = DriveService(google_auth.get_credentials())
+            root_id = scanner.get_root_id() if folder_id == 'root' else folder_id
+            items = scanner.list_all_items(lambda n: _scan_job.update(loaded=n))
+            result, full = dedup.analyze(items, root_id, folder_name)
+            with _scan_lock:
+                _scan_data.update(full)
+                _scan_job.update(status='done', result=result)
+        except Exception as exc:
+            with _scan_lock:
+                _scan_job.update(status='error', error=str(exc))
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/dedup/status')
+def api_dedup_status():
+    with _scan_lock:
+        return jsonify(dict(_scan_job))
+
+
+def _plan_duplicate_delete(ds, groups, keep_ids, min_size) -> list[dict]:
+    """Re-list Drive so a file is only trashed while its kept copy still exists."""
+    _delete_job.update(phase='Đang kiểm tra lại với Drive...')
+    now = {it['id']: (it.get('md5Checksum'), int(it.get('size') or 0))
+           for it in ds.list_all_items() if it.get('ownedByMe')}
+    targets = []
+    for group in groups:
+        keeper = next((f for f in group if f['id'] in keep_ids), group[0])
+        content = (keeper['md5'], keeper['size'])
+        if keeper['size'] < min_size or now.get(keeper['id']) != content:
+            continue
+        targets += [f for f in group if f['id'] != keeper['id'] and now.get(f['id']) == content]
+    return targets
+
+
+def _plan_folder_delete(ds, folders) -> list[dict]:
+    targets = []
+    for i, folder in enumerate(folders, 1):
+        if _delete_cancel.is_set():
+            break
+        _delete_job.update(phase=f'Đang kiểm tra thư mục rỗng {i}/{len(folders)}...')
+        if ds.is_folder_tree_empty(folder['id']):
+            targets.append(folder)
+    return targets
+
+
+@app.route('/api/dedup/delete', methods=['POST'])
+def api_dedup_delete():
+    if not _get_ds():
+        return jsonify({'error': 'Not authenticated'}), 401
+    data = request.get_json() or {}
+    kind = data.get('kind')
+    if kind not in ('exact_files', 'empty_folders', 'selected'):
+        return jsonify({'error': 'kind không hợp lệ'}), 400
+    keep_ids = set(data.get('keep_ids') or [])
+    min_size = float(data.get('min_size_mb') or 0) * 1024 * 1024
+
+    with _scan_lock:
+        if _delete_job['status'] == 'running':
+            return jsonify({'error': 'Đang có một lượt xóa khác'}), 409
+        if kind == 'selected':
+            # hand-picked items: only ids shown in the current scan result are accepted
+            listed = dedup.listed_items(_scan_job.get('result') or {})
+            ids = list(dict.fromkeys(data.get('ids') or []))
+            if not ids or any(i not in listed for i in ids):
+                return jsonify({'error': 'Mục chọn không có trong kết quả quét, hãy quét lại'}), 400
+            groups = [listed[i] for i in ids]
+        elif kind not in _scan_data:
+            return jsonify({'error': 'Hãy quét lại trước khi xóa'}), 400
+        else:
+            groups = _scan_data.pop(kind)  # one delete per scan
+        _delete_job.clear()
+        _delete_job.update(status='running', phase='Đang chuẩn bị...', done=0, failed=0, total=0)
+        _delete_cancel.clear()
+
+    def run():
+        try:
+            worker = DriveService(google_auth.get_credentials())
+            if kind == 'exact_files':
+                targets = _plan_duplicate_delete(worker, groups, keep_ids, min_size)
+            elif kind == 'empty_folders':
+                targets = _plan_folder_delete(worker, groups)
+            else:
+                targets = groups
+            _delete_job.update(phase='Đang chuyển vào Thùng rác...', total=len(targets))
+            done, failed = worker.trash_items(
+                [t['id'] for t in targets],
+                lambda d, f: _delete_job.update(done=d, failed=f),
+                _delete_cancel)
+
+            trashed = set(done)
+            log_path = os.path.join(cfg.DATA_DIR, f"trashed_{datetime.datetime.now():%Y%m%d_%H%M%S}.log")
+            with open(log_path, 'w', encoding='utf-8') as log:
+                for t in targets:
+                    if t['id'] in trashed:
+                        log.write(f"{t['id']}\t{t['path']}/{t['name']}\n")
+            with _scan_lock:
+                _delete_job.update(status='done', done=len(done), failed=len(failed), ids=done, log_path=log_path,
+                                   first_error=next(iter(failed.values()), None),
+                                   cancelled=_delete_cancel.is_set())
+        except Exception as exc:
+            with _scan_lock:
+                _delete_job.update(status='error', error=str(exc))
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/dedup/delete/item', methods=['POST'])
+def api_dedup_delete_item():
+    """Trash one item picked by the user from the scan result."""
+    if not _get_ds():
+        return jsonify({'error': 'Not authenticated'}), 401
+    item_id = (request.get_json() or {}).get('id')
+    with _scan_lock:
+        if _delete_job['status'] == 'running':
+            return jsonify({'error': 'Đang xóa hàng loạt, chờ xong đã'}), 409
+        item = dedup.listed_items(_scan_job.get('result') or {}).get(item_id)
+    if not item:
+        return jsonify({'error': 'Mục không có trong kết quả quét, hãy quét lại'}), 400
+
+    try:
+        worker = DriveService(google_auth.get_credentials())
+        done, failed = worker.trash_items([item_id])
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 500
+    if not done:
+        return jsonify({'error': failed.get(item_id, 'Không xóa được')}), 502
+
+    log_path = os.path.join(cfg.DATA_DIR, f"trashed_{datetime.datetime.now():%Y%m%d}_single.log")
+    with open(log_path, 'a', encoding='utf-8') as log:
+        log.write(f"{item_id}\t{item['path']}/{item['name']}\n")
+    return jsonify({'ok': True})
+
+
+@app.route('/api/dedup/delete/status')
+def api_dedup_delete_status():
+    with _scan_lock:
+        return jsonify(dict(_delete_job))
+
+
+@app.route('/api/dedup/delete/cancel', methods=['POST'])
+def api_dedup_delete_cancel():
+    _delete_cancel.set()
+    return jsonify({'ok': True})
+
+
 # ─── TeraBox Clone API ────────────────────────────────────────────────────────
 _terabox_clone_jobs: dict = {}
 _terabox_clone_jobs_lock = threading.Lock()
@@ -711,17 +893,15 @@ def api_terabox_clone():
         return jsonify({'error': 'local_path is required and must exist'}), 400
 
     job_id    = _uuid.uuid4().hex
-    log_q: q_module.Queue = q_module.Queue()
     cancel_event = threading.Event()
 
-    job = {'queue': log_q, 'status': 'running', 'log': [], 'cancel_event': cancel_event}
+    job = {'status': 'running', 'log': [], 'cancel_event': cancel_event}
     with _terabox_clone_jobs_lock:
         _terabox_clone_jobs[job_id] = job
 
     def _record(evt: dict):
         with _terabox_clone_jobs_lock:
             job['log'].append(evt)
-        log_q.put(evt)
 
     def run():
         def on_log(msg):
@@ -735,13 +915,26 @@ def api_terabox_clone():
             _record({'type': 'log', 'msg': '🚀 Bắt đầu quét & upload...'})
             
             if os.path.isdir(local_path):
-                stats = ds.clone_from_mount_recursive(local_path, dest_id, on_log, cancel_event)
+                target_id, created = dest_id, 0
+                folder_name = os.path.basename(os.path.normpath(local_path))
+                # a drive root ("T:\\") has no name: upload straight into the destination
+                if folder_name and not folder_name.endswith(':'):
+                    existing = ds.get_existing_items(dest_id)
+                    target_id = existing.get((folder_name, True))
+                    if not target_id:
+                        target_id = ds.create_folder(folder_name, dest_id)['id']
+                        created = 1
+                        _record({'type': 'log', 'msg': f'📁 Đã TẠO thư mục: {folder_name}'})
+                stats = ds.clone_from_mount_recursive(local_path, target_id, on_log, cancel_event)
+                stats['folders_created'] += created
             else:
                 stats = {"copied": 0, "skipped": 0, "folders_created": 0, "errors": 0}
                 file_name = os.path.basename(local_path)
                 try:
-                    ds.upload_file_from_path(local_path, dest_id, file_name, on_log, cancel_event)
-                    if not cancel_event.is_set():
+                    if (file_name, False) in ds.get_existing_items(dest_id):
+                        stats["skipped"] += 1
+                        on_log(f"  ⏩ Đã tồn tại, BỎ QUA: {file_name}")
+                    elif ds.upload_file_from_path(local_path, dest_id, file_name, on_log, cancel_event):
                         stats["copied"] += 1
                 except Exception as exc:
                     stats["errors"] += 1
@@ -762,43 +955,38 @@ def api_terabox_clone():
 
     threading.Thread(target=run, daemon=True).start()
 
+    return jsonify({'ok': True, 'job_id': job_id})
+
+
+@app.route('/api/terabox/clone/<job_id>/stream')
+def api_terabox_clone_stream(job_id: str):
+    with _terabox_clone_jobs_lock:
+        job = _terabox_clone_jobs.get(job_id)
+    if not job:
+        return jsonify({'error': 'Job not found'}), 404
+    # EventSource sends this on reconnect, so already-shown lines are not repeated
+    start = request.headers.get('Last-Event-ID', 0, type=int)
+
     def generate():
-        yield 'data: ' + json.dumps({'type': 'job_id', 'job_id': job_id}) + '\n\n'
-        
-        with _terabox_clone_jobs_lock:
-            j = _terabox_clone_jobs.get(job_id)
-        if not j:
-            yield 'data: {"type":"error","msg":"Job not found"}\n\n'
-            return
-            
-        with _terabox_clone_jobs_lock:
-            history = list(j['log'])
-        for evt in history:
-            yield 'data: ' + json.dumps(evt, ensure_ascii=False) + '\n\n'
-            
-        with _terabox_clone_jobs_lock:
-            done = j['status'] in ('done', 'error')
-        if done:
-            return
-            
-        lq: q_module.Queue = j['queue']
+        sent, idle = start, 0.0
         while True:
-            try:
-                item = lq.get(timeout=SSE_PING_INTERVAL)
-                yield 'data: ' + json.dumps(item, ensure_ascii=False) + '\n\n'
-                if item.get('type') in ('done', 'error'):
-                    break
-            except q_module.Empty:
+            with _terabox_clone_jobs_lock:
+                pending = job['log'][sent:]
+            for evt in pending:
+                sent += 1
+                yield f'id: {sent}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n'
+                if evt.get('type') in ('done', 'error'):
+                    return
+            time.sleep(0.5)
+            idle = 0.0 if pending else idle + 0.5
+            if idle >= SSE_PING_INTERVAL:
+                idle = 0.0
                 yield 'data: {"type":"ping"}\n\n'
 
     return Response(
         generate(),
         mimetype='text/event-stream',
-        headers={
-            'Cache-Control': 'no-cache',
-            'X-Accel-Buffering': 'no',
-            'Connection': 'keep-alive',
-        },
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
     )
 
 @app.route('/api/terabox/clone/<job_id>/cancel', methods=['POST'])

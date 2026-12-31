@@ -38,6 +38,10 @@
                 <span class="nav-icon">📥</span>
                 <span class="nav-label">Clone</span>
             </button>
+            <button class="nav-item" data-tab="dedup" id="nav-dedup">
+                <span class="nav-icon">🔍</span>
+                <span class="nav-label">Trùng lặp</span>
+            </button>
             <button class="nav-item" data-tab="terabox" id="nav-terabox">
                 <span class="nav-icon">☁️</span>
                 <span class="nav-label">TeraBox Clone</span>
@@ -238,6 +242,14 @@
                     <p class="hint-text" style="margin-top: 8px;">Nếu chọn, app sẽ lấy tên thư mục từ link share (VD: "Doraemon") và tạo một thư mục tương ứng bên trong Thư mục đích, sau đó mới copy các file vào trong thư mục đó.</p>
                 </div>
 
+                <div class="card" style="margin-bottom: 24px;">
+                    <label style="display: flex; align-items: center; cursor: pointer; gap: 8px;">
+                        <input type="checkbox" id="clone-skip-content" checked style="width: 16px; height: 16px;">
+                        <span style="font-weight: 500;">Bỏ qua file trùng nội dung dù khác tên</span>
+                    </label>
+                    <p class="hint-text" style="margin-top: 8px;">So sánh mã MD5 với các file đã có trong cùng thư mục đích.</p>
+                </div>
+
                 <!-- Start / Cancel buttons -->
                 <div style="display: flex; gap: 10px; margin-bottom: 14px;">
                     <button class="btn btn-primary btn-block btn-large" id="clone-btn"
@@ -281,6 +293,28 @@
                         </div>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <!-- Duplicate Tab -->
+        <div class="tab-panel hidden" data-tab="dedup" id="panel-dedup">
+            <div class="panel-scroll">
+                <div class="panel-header">
+                    <h1 class="panel-title">🔍 Tìm trùng lặp</h1>
+                    <p class="panel-subtitle">Quét thư mục (gồm cả thư mục con) và liệt kê các mục nghi trùng. Quét không thay đổi gì; chỉ xóa khi bạn bấm nút và xác nhận. Chỉ xét mục do bạn sở hữu.</p>
+                </div>
+                <div class="section-label">📂 Thư mục cần quét</div>
+                <div class="card">
+                    <div class="card-row">
+                        <span class="folder-display" id="dedup-folder-name">My Drive</span>
+                        <button class="btn btn-primary btn-sm" onclick="App.openDedupFolderBrowser()">Duyệt</button>
+                    </div>
+                </div>
+                <button class="btn btn-primary btn-block btn-large" id="dedup-btn" onclick="App.startDedupScan()">🔍 Bắt đầu quét</button>
+                <p class="list-status" id="dedup-status"></p>
+                <p class="list-status" id="dedup-delete-status"></p>
+                <button class="btn btn-danger-outline btn-sm hidden" id="dedup-delete-cancel" onclick="App.cancelDedupDelete()">⛔ Dừng xóa</button>
+                <div id="dedup-results"></div>
             </div>
         </div>
 
@@ -515,6 +549,18 @@
     </div>
 </div>
 
+<div class="modal-backdrop" id="dedup-confirm" style="display:none">
+    <div class="modal">
+        <div class="modal-header"><span class="modal-title">🗑 Xác nhận xóa</span></div>
+        <p class="dedup-confirm-text" id="dedup-confirm-text"></p>
+        <div class="dedup-confirm-actions">
+            <button class="btn btn-ghost btn-sm" id="dedup-confirm-no">Hủy</button>
+            <button class="btn btn-danger" id="dedup-confirm-yes">Chuyển vào Thùng rác</button>
+        </div>
+    </div>
+</div>
+
 <script src="/app.js"></script>
+<script src="/dedup.js"></script>
 </body>
 </html>

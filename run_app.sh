@@ -19,11 +19,14 @@ echo "    GDriveCloner Desktop App Launcher"
 echo "========================================"
 echo ""
 
-# 1. Quyen root
-if [ "$EUID" -ne 0 ]; then
-    echo -e "${YELLOW}Requesting root privileges...${NC}"
-    exec sudo "$0" "$@"
+# 1. Khong chay bang root (pywebview/GUI khong hien cua so khi la root)
+if [ "$EUID" -eq 0 ]; then
+    echo -e "${RED}LOI: Dung chay script nay bang sudo/root. Hay chay: ./run_app.sh${NC}"
+    exit 1
 fi
+
+# Giu terminal mo de doc loi neu app thoat bat thuong
+trap 'rc=$?; if [ $rc -ne 0 ]; then echo -e "${RED}Script that bai (ma $rc).${NC}"; read -r -p "Nhan Enter de dong..." _; fi' EXIT
 
 # 2. Kiem tra Python 3
 echo -e "${YELLOW}[1/3] Kiem tra Python 3...${NC}"
@@ -36,7 +39,7 @@ echo -e "${GREEN}OK - Python $PYTHON_VERSION${NC}"
 
 # 3. Cai dependencies
 echo -e "${YELLOW}[2/3] Cai dat dependencies...${NC}"
-python3 -m pip install --upgrade pip --quiet --no-warn-script-location 2>/dev/null
+python3 -m pip install --upgrade pip --quiet --no-warn-script-location 2>/dev/null || true
 python3 -m pip install -r "$SCRIPT_DIR/requirements.txt" --quiet --no-warn-script-location
 echo -e "${GREEN}OK - Tat ca dependencies da san sang${NC}"
 
@@ -47,8 +50,5 @@ echo -e "${GREEN}Cua so app se hien ra trong giay lat...${NC}"
 echo -e "${GREEN}De thoat: click chuot phai icon tray chon Thoat${NC}"
 echo ""
 
-if command -v pythonw &>/dev/null; then
-    pythonw "$SCRIPT_DIR/app.py" &
-else
-    python3 "$SCRIPT_DIR/app.py" &
-fi
+# Chay foreground de terminal khong dong va thay duoc log/loi
+python3 "$SCRIPT_DIR/app.py"

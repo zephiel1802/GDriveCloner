@@ -125,6 +125,96 @@ class DriveService:
             "is_folder": is_folder,
         }
 
+    def list_all_items(self, progress_callback=None) -> list[dict]:
+        """
+        Flat listing of every non-trashed item visible to the user (1000 per request),
+        much cheaper than walking the tree folder by folder. Includes items owned by
+        others, so a folder holding them is not mistaken for empty.
+        """
+        items, page_token = [], None
+        while True:
+            resp = self.service.files().list(
+                q="trashed = false",
+                spaces="drive",
+                fields="nextPageToken, files(id, name, mimeType, parents, size, md5Checksum, ownedByMe)",
+                pageSize=1000,
+                pageToken=page_token,
+            ).execute(num_retries=5)
+            items.extend(resp.get("files", []))
+            if progress_callback:
+                progress_callback(len(items))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                return items
+
+    def is_folder_tree_empty(self, folder_id: str) -> bool:
+        """Live check: the subtree holds only folders owned by the user."""
+        pending = [folder_id]
+        while pending:
+            parent, page_token = pending.pop(), None
+            while True:
+                resp = self.service.files().list(
+                    q=f"'{parent}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, mimeType, ownedByMe)",
+                    pageSize=1000,
+                    pageToken=page_token,
+                ).execute(num_retries=5)
+                for it in resp.get("files", []):
+                    if it["mimeType"] != "application/vnd.google-apps.folder" or not it.get("ownedByMe"):
+                        return False
+                    pending.append(it["id"])
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+        return True
+
+    def trash_items(self, ids: list[str], progress_callback=None, cancel_event=None) -> tuple[list, dict]:
+        """
+        Move items to Trash (recoverable for 30 days), 100 per batch request,
+        retrying rate limits with backoff. Returns (trashed_ids, {id: error}).
+        """
+        import time
+
+        done, failed = [], {}
+        for start in range(0, len(ids), 100):
+            pending = ids[start:start + 100]
+            for attempt in range(6):
+                if cancel_event and cancel_event.is_set():
+                    return done, failed
+                retry = {}
+
+                def on_response(item_id, _response, error):
+                    if error is None:
+                        done.append(item_id)
+                        failed.pop(item_id, None)
+                        return
+                    failed[item_id] = str(error)
+                    status = getattr(error.resp, "status", 0)
+                    if status == 429 or status >= 500 or (status == 403 and "ratelimit" in str(error).lower()):
+                        retry[item_id] = True
+
+                batch = self.service.new_batch_http_request(callback=on_response)
+                for item_id in pending:
+                    batch.add(self.service.files().update(
+                        fileId=item_id, body={"trashed": True}, fields="id"), request_id=item_id)
+                try:
+                    batch.execute()
+                except Exception as exc:  # network error: retry whatever got no answer
+                    for item_id in set(pending) - set(done):
+                        failed[item_id] = str(exc)
+                        retry[item_id] = True
+
+                pending = list(retry)
+                if progress_callback:
+                    progress_callback(len(done), len(failed))
+                if not pending:
+                    break
+                time.sleep(2 ** attempt)
+        return done, failed
+
+    def get_root_id(self) -> str:
+        return self.service.files().get(fileId="root", fields="id").execute()["id"]
+
     # ──────────────────────────────────────────────
     # Temp folder creation & sharing
     # ──────────────────────────────────────────────
@@ -282,10 +372,11 @@ class DriveService:
     # Max seconds to wait during exponential backoff
     _MAX_BACKOFF = 300
 
-    def get_existing_items(self, folder_id: str) -> dict:
+    def get_existing_items(self, folder_id: str, md5_index: "dict | None" = None) -> dict:
         """
         Return a dict keyed by (name, is_folder) → file_id for all
         non-trashed children of folder_id.  Used for resume/skip logic.
+        If md5_index is given, it is filled with md5Checksum → file name.
         """
         items: dict = {}
         page_token = None
@@ -293,7 +384,7 @@ class DriveService:
             query = f"'{folder_id}' in parents and trashed=false"
             resp = self.service.files().list(
                 q=query,
-                fields="nextPageToken, files(id, name, mimeType)",
+                fields="nextPageToken, files(id, name, mimeType, md5Checksum)",
                 pageSize=1000,
                 pageToken=page_token,
                 supportsAllDrives=True,
@@ -302,6 +393,8 @@ class DriveService:
             for f in resp.get("files", []):
                 is_folder = (f["mimeType"] == "application/vnd.google-apps.folder")
                 items[(f["name"], is_folder)] = f["id"]
+                if md5_index is not None and f.get("md5Checksum"):
+                    md5_index[f["md5Checksum"]] = f["name"]
             page_token = resp.get("nextPageToken")
             if not page_token:
                 break
@@ -371,6 +464,7 @@ class DriveService:
         log_callback=None,
         cancel_event=None,
         _stats: "dict | None" = None,
+        skip_same_content: bool = False,
     ) -> dict:
         """
         Recursively clone source_folder_id into dest_parent_id.
@@ -396,7 +490,8 @@ class DriveService:
             return _stats
 
         # --- snapshot of what already exists at destination ---
-        existing = self.get_existing_items(dest_parent_id)
+        md5_index: dict = {}
+        existing = self.get_existing_items(dest_parent_id, md5_index)
 
         page_token = None
         while True:
@@ -407,7 +502,7 @@ class DriveService:
             query = f"'{source_folder_id}' in parents and trashed=false"
             resp = self.service.files().list(
                 q=query,
-                fields="nextPageToken, files(id, name, mimeType)",
+                fields="nextPageToken, files(id, name, mimeType, md5Checksum)",
                 pageSize=1000,
                 pageToken=page_token,
                 supportsAllDrives=True,
@@ -441,13 +536,17 @@ class DriveService:
 
                     # recurse
                     self.clone_folder_recursive(
-                        item["id"], dest_folder_id, log_callback, cancel_event, _stats
+                        item["id"], dest_folder_id, log_callback, cancel_event, _stats,
+                        skip_same_content,
                     )
 
                 else:
                     if key in existing:
                         _stats["skipped"] += 1
                         _log(f"  ⏩ Đã tồn tại, BỎ QUA: {item['name']}")
+                    elif skip_same_content and item.get("md5Checksum") in md5_index:
+                        _stats["skipped"] += 1
+                        _log(f"  ⏩ Trùng nội dung với '{md5_index[item['md5Checksum']]}', BỎ QUA: {item['name']}")
                     else:
                         file_meta = {
                             "name": item["name"],
@@ -458,6 +557,8 @@ class DriveService:
                                 item["id"], file_meta, log_callback, cancel_event=cancel_event
                             )
                             _stats["copied"] += 1
+                            if item.get("md5Checksum"):
+                                md5_index[item["md5Checksum"]] = item["name"]
                             _log(f"  📄 Đã COPY MỚI: {item['name']}")
                         except Exception as exc:
                             _stats["errors"] += 1
@@ -477,6 +578,7 @@ class DriveService:
         file_name: Optional[str] = None,
         log_callback=None,
         cancel_event=None,
+        skip_same_content: bool = False,
     ) -> dict:
         """
         Clone a single file directly into dest_parent_id.
@@ -504,13 +606,26 @@ class DriveService:
                 file_name = source_file_id
 
         # Check if already exists at destination
-        existing = self.get_existing_items(dest_parent_id)
+        md5_index: dict = {}
+        existing = self.get_existing_items(dest_parent_id, md5_index)
         key = (file_name, False)
 
         if key in existing:
             stats["skipped"] += 1
             _log(f"  ⏩ Đã tồn tại tại đích, BỎ QUA: {file_name}")
             return stats
+
+        if skip_same_content:
+            try:
+                md5 = self.service.files().get(
+                    fileId=source_file_id, fields="md5Checksum", supportsAllDrives=True
+                ).execute().get("md5Checksum")
+            except Exception:
+                md5 = None
+            if md5 in md5_index:
+                stats["skipped"] += 1
+                _log(f"  ⏩ Trùng nội dung với '{md5_index[md5]}', BỎ QUA: {file_name}")
+                return stats
 
         file_meta = {
             "name": file_name,
@@ -544,146 +659,8 @@ class DriveService:
         Uploads a local file (e.g. from TeraBox mount) to Google Drive.
         Uses MediaFileUpload for chunked, resumable uploads.
         """
-        import time as _time
-        from googleapiclient.http import MediaFileUpload
-        
-        def _log(msg):
-            if log_callback:
-                log_callback(msg)
-                
-        if cancel_event and cancel_event.is_set():
-            _log(f"  ⛔ Đã hủy upload: {file_name}")
-            return {}
-
-        file_metadata = {
-            "name": file_name,
-            "parents": [dest_folder_id]
-        }
-
-        # Use 8MB chunk size (8 * 1024 * 1024)
-        media = MediaFileUpload(local_path, mimetype='application/octet-stream', resumable=True, chunksize=8388608)
-        
-        request = self.service.files().create(body=file_metadata, media_body=media, fields="id, name")
-        
-        response = None
-        while response is None:
-            if cancel_event and cancel_event.is_set():
-                _log(f"  ⛔ Đã hủy upload: {file_name}")
-                return {}
-                
-            try:
-                status, response = request.next_chunk()
-                if status and log_callback:
-                    # Could log progress here if needed, e.g., int(status.progress() * 100)
-                    pass
-            except Exception as exc:
-                # Basic retry logic for HTTP errors could be added here similar to _copy_with_backoff
-                raise
-
-        _log(f"  ✅ Đã UPLOAD MỚI: {file_name}")
-        return response
-
-    def clone_from_mount_recursive(
-        self,
-        local_dir: str,
-        dest_parent_id: str,
-        log_callback=None,
-        cancel_event=None,
-        _stats: "dict | None" = None,
-    ) -> dict:
-        """
-        Recursively upload from a local directory (e.g. TeraBox mount) to Drive.
-        Skips files/folders that already exist (resume-safe).
-        """
+        import mimetypes
         import os
-        import time as _time
-
-        if _stats is None:
-            _stats = {"copied": 0, "skipped": 0, "folders_created": 0, "errors": 0}
-
-        def _log(msg):
-            if log_callback:
-                log_callback(msg)
-
-        if cancel_event and cancel_event.is_set():
-            _log("⛔ Tiến trình đã bị hủy.")
-            return _stats
-
-        # --- snapshot of what already exists at destination ---
-        existing = self.get_existing_items(dest_parent_id)
-
-        try:
-            items = os.listdir(local_dir)
-        except Exception as e:
-            _log(f"❌ Lỗi khi đọc thư mục {local_dir}: {e}")
-            _stats["errors"] += 1
-            return _stats
-
-        for item_name in items:
-            if cancel_event and cancel_event.is_set():
-                _log("⛔ Tiến trình đã bị hủy.")
-                break
-
-            item_path = os.path.join(local_dir, item_name)
-            is_folder = os.path.isdir(item_path)
-            key = (item_name, is_folder)
-
-            if is_folder:
-                if key in existing:
-                    dest_folder_id = existing[key]
-                    _log(f"📁 Thư mục đã có: {item_name} → Đang quét bên trong...")
-                else:
-                    meta = {
-                        "name": item_name,
-                        "mimeType": "application/vnd.google-apps.folder",
-                        "parents": [dest_parent_id],
-                    }
-                    new_folder = self.service.files().create(
-                        body=meta, fields="id"
-                    ).execute()
-                    dest_folder_id = new_folder["id"]
-                    _stats["folders_created"] += 1
-                    _log(f"📁 Đã TẠO MỚI thư mục: {item_name}")
-
-                # recurse
-                self.clone_from_mount_recursive(
-                    item_path, dest_folder_id, log_callback, cancel_event, _stats
-                )
-
-            else:
-                if key in existing:
-                    _stats["skipped"] += 1
-                    _log(f"  ⏩ Đã tồn tại, BỎ QUA: {item_name}")
-                else:
-                    try:
-                        self.upload_file_from_path(
-                            item_path, dest_parent_id, item_name, log_callback, cancel_event
-                        )
-                        _stats["copied"] += 1
-                    except Exception as exc:
-                        _stats["errors"] += 1
-                        _log(f"  ❌ Lỗi khi upload {item_name}: {exc}")
-                    _time.sleep(0.1)   # light throttle
-
-        return _stats
-
-    # ──────────────────────────────────────────────
-    # TeraBox / Local to Drive (Upload)
-    # ──────────────────────────────────────────────
-    
-    def upload_file_from_path(
-        self,
-        local_path: str,
-        dest_folder_id: str,
-        file_name: str,
-        log_callback=None,
-        cancel_event=None,
-    ) -> dict:
-        """
-        Uploads a local file (e.g. from TeraBox mount) to Google Drive.
-        Uses MediaFileUpload for chunked, resumable uploads.
-        """
-        import time as _time
         from googleapiclient.http import MediaFileUpload
         
         def _log(msg):
@@ -700,24 +677,27 @@ class DriveService:
         }
 
         # Use 8MB chunk size (8 * 1024 * 1024)
-        media = MediaFileUpload(local_path, mimetype='application/octet-stream', resumable=True, chunksize=8388608)
+        mime_type = mimetypes.guess_type(file_name)[0] or 'application/octet-stream'
+        # an empty file cannot be sent as a resumable upload
+        resumable = os.path.getsize(local_path) > 0
+        media = MediaFileUpload(local_path, mimetype=mime_type, resumable=resumable, chunksize=8388608)
         
         request = self.service.files().create(body=file_metadata, media_body=media, fields="id, name", supportsAllDrives=True)
         
-        response = None
-        while response is None:
-            if cancel_event and cancel_event.is_set():
-                _log(f"  ⛔ Đã hủy upload: {file_name}")
-                return {}
-                
-            try:
-                status, response = request.next_chunk()
-                if status and log_callback:
-                    # Could log progress here if needed, e.g., int(status.progress() * 100)
-                    pass
-            except Exception as exc:
-                # Basic retry logic for HTTP errors could be added here similar to _copy_with_backoff
-                raise
+        if not resumable:
+            response = request.execute(num_retries=5)
+        else:
+            response, reported = None, 0
+            while response is None:
+                if cancel_event and cancel_event.is_set():
+                    _log(f"  ⛔ Đã hủy upload: {file_name}")
+                    return {}
+                status, response = request.next_chunk(num_retries=5)
+                if status:
+                    step = int(status.progress() * 4) * 25
+                    if step > reported:
+                        reported = step
+                        _log(f"  ⬆️ {file_name}: {step}%")
 
         _log(f"  ✅ Đã UPLOAD MỚI: {file_name}")
         return response
@@ -758,7 +738,9 @@ class DriveService:
             _stats["errors"] += 1
             return _stats
 
-        for item_name in items:
+        for item_name in sorted(items):
+            if item_name == '.DS_Store' or item_name.startswith('._'):
+                continue
             if cancel_event and cancel_event.is_set():
                 _log("⛔ Tiến trình đã bị hủy.")
                 break
@@ -795,10 +777,10 @@ class DriveService:
                     _log(f"  ⏩ Đã tồn tại, BỎ QUA: {item_name}")
                 else:
                     try:
-                        self.upload_file_from_path(
+                        if self.upload_file_from_path(
                             item_path, dest_parent_id, item_name, log_callback, cancel_event
-                        )
-                        _stats["copied"] += 1
+                        ):
+                            _stats["copied"] += 1
                     except Exception as exc:
                         _stats["errors"] += 1
                         _log(f"  ❌ Lỗi khi upload {item_name}: {exc}")
