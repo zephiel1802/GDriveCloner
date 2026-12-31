@@ -1026,3 +1026,26 @@ html, body {
     font-weight: 600;
     color: var(--success);
 }
+
+/* ─── Duplicate finder ─────────────────────────────────────── */
+.dedup-section { margin-top: 14px; }
+.dedup-section summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+.dedup-group { margin-bottom: 8px; }
+.dedup-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.dedup-info { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.folder-item.selected { background: rgba(79,142,247,0.2); }
+.dedup-toolbar { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
+.dedup-toolbar input { width: 70px; }
+.dedup-pick { display: flex; align-items: center; gap: 8px; }
+.dedup-pick .dedup-row { flex: 1; min-width: 0; }
+.dedup-keep { flex-shrink: 0; min-width: 76px; background: transparent; border: 1px solid var(--error); color: var(--error); }
+.dedup-keep.is-kept { border-color: var(--success); color: var(--success); }
+.btn.hidden { display: none; }
+.dedup-row.is-trashed .dedup-info { opacity: 0.45; text-decoration: line-through; }
+.dedup-confirm-text { padding: 16px 20px; line-height: 1.5; }
+.dedup-confirm-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 0 20px 20px; }
+.dedup-check { width: 16px; height: 16px; flex-shrink: 0; cursor: pointer; }
+.dedup-check:disabled { visibility: hidden; }
+.dedup-row.is-trashed .dedup-check { visibility: visible; cursor: default; }
+.dedup-selection { position: sticky; bottom: 0; display: flex; align-items: center; gap: 10px; padding: 12px 0; margin-top: 14px; background: var(--bg, #111); }
+.dedup-select-all { margin-bottom: 8px; }

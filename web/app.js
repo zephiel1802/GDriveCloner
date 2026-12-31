@@ -73,7 +73,7 @@ const App = {
     /** Warn the user before closing tab/browser while a clone is running */
     _bindBeforeUnload() {
         window.addEventListener('beforeunload', (e) => {
-            if (!this.state.cloneRunning) return;
+            if (!this.state.cloneRunning && !this.state.teraboxRunning) return;
             // Standard way to trigger browser's native confirmation dialog
             e.preventDefault();
             e.returnValue = 'Clone đang chạy! Nếu tắt bây giờ, quá trình sẽ bị hủy giữa chừng. Bạn chắc chắn muốn thoát?';
@@ -255,6 +255,9 @@ const App = {
 
             const src = document.getElementById('src-folder-name');
             if (src) src.textContent = this.state.config.source_folder_name || 'My Drive';
+
+            const tb = document.getElementById('terabox-path');
+            if (tb) tb.value = this.state.config.terabox_mount_path || '';
 
             const dur = document.getElementById('default-duration');
             if (dur) dur.value = this.state.config.default_duration_hours || 24;
@@ -679,6 +682,7 @@ const App = {
     openFolderBrowser() {
         if (!this.state.authenticated) { this.showToast('❌ Chưa đăng nhập', 'error'); this.switchTab('settings'); return; }
         this.state.cloneFolderBrowserMode = false;
+        this.state.dedupFolderBrowserMode = false;
         document.getElementById('folder-modal').style.display = 'flex';
         this.state.folderStack = [{ id: 'root', name: 'My Drive' }];
         this._loadFolderChildren('root');
@@ -686,6 +690,10 @@ const App = {
 
     closeFolderBrowser() {
         document.getElementById('folder-modal').style.display = 'none';
+        document.querySelector('#folder-modal .modal-title').textContent = '📂 Chọn thư mục';
+        if (this._oldModalFooterHtml) {
+            document.querySelector('.modal-footer').innerHTML = this._oldModalFooterHtml;
+        }
     },
 
     closeFolderBrowserOutside(e) {
@@ -745,12 +753,16 @@ const App = {
     selectCurrentFolder() {
         const current = this.state.folderStack[this.state.folderStack.length - 1];
 
+        if (this.state.dedupFolderBrowserMode) {
+            this.dedupFolder = current;
+            document.getElementById('dedup-folder-name').textContent = current.name;
+            this.closeFolderBrowser();
+            return;
+        }
+
         if (this.state.cloneFolderBrowserMode) {
             // Clone mode: save as destination, don't touch config
-            this.state.cloneDestId   = current.id;
-            this.state.cloneDestName = current.name;
-            const label = document.getElementById('clone-dest-name');
-            if (label) label.textContent = current.name;
+            this._setCloneDest(current.id, current.name);
             this.closeFolderBrowser();
             this.showToast(`📂 Đích: ${current.name}`, 'success');
             return;
@@ -811,9 +823,7 @@ const App = {
 
             const folder = data.folder;
             // Auto-select as destination
-            this.state.cloneDestId   = folder.id;
-            this.state.cloneDestName = folder.name;
-            document.getElementById('clone-dest-name').textContent = '📁 ' + folder.name;
+            this._setCloneDest(folder.id, folder.name);
 
             nameInput.value    = '';
             btn.textContent    = '＋ Tạo & chọn';
@@ -834,9 +844,17 @@ const App = {
         }
     },
 
+    _setCloneDest(id, name) {
+        this.state.cloneDestId   = id;
+        this.state.cloneDestName = name;
+        document.getElementById('clone-dest-name').textContent   = name;
+        document.getElementById('terabox-dest-name').textContent = name;
+    },
+
     openCloneFolderBrowser() {
         if (!this.state.authenticated) { this.showToast('❌ Chưa đăng nhập', 'error'); this.switchTab('settings'); return; }
         this.state.cloneFolderBrowserMode = true;
+        this.state.dedupFolderBrowserMode = false;
         document.getElementById('folder-modal').style.display = 'flex';
         this.state.folderStack = [{ id: 'root', name: 'My Drive' }];
         this._loadFolderChildren('root');
@@ -1083,6 +1101,7 @@ const App = {
                 source_id:      link,
                 dest_folder_id: this.state.cloneDestId,
                 auto_folder:    autoFolder,
+                skip_same_content: !!document.getElementById('clone-skip-content')?.checked,
             };
 
             let linkSuccess = false;
@@ -1366,6 +1385,14 @@ Object.assign(App, {
         const modal = document.getElementById('folder-modal');
         const title = modal.querySelector('.modal-title');
         title.innerHTML = '☁️ Chọn file / thư mục từ TeraBox';
+        const footer = modal.querySelector('.modal-footer');
+        if (!this._oldModalFooterHtml) this._oldModalFooterHtml = footer.innerHTML;
+        footer.innerHTML = `
+            <button class="btn btn-ghost" onclick="App.closeFolderBrowser()">Hủy</button>
+            <button class="btn btn-primary" onclick="App.confirmTeraBoxSelection()">✓ Chọn mục này</button>
+        `;
+        this._pendingTeraBox = null;
+        document.getElementById('folder-breadcrumb').innerHTML = '';
         
         // Custom browse logic for TeraBox
         this._fetchTeraBoxPath(''); // root path (reads from config.json)
@@ -1387,89 +1414,67 @@ Object.assign(App, {
             
             // Build UI
             this._renderTeraBoxBreadcrumb(data.path);
-            this._renderTeraBoxList(data.items, data.path);
+            this._renderTeraBoxList(data.items);
         } catch (e) {
             list.innerHTML = `<div class="empty-state" style="color:var(--error)">❌ Lỗi: ${e.message}</div>`;
         }
     },
 
     _renderTeraBoxBreadcrumb(fullPath) {
-        const bc = document.getElementById('folder-breadcrumb');
+        const bc  = document.getElementById('folder-breadcrumb');
+        const sep = fullPath.includes('\\') ? '\\' : '/';
         const parts = fullPath.split(/[\\/]/).filter(Boolean);
-        
-        let html = '';
-        let currentBuild = '';
-        
-        parts.forEach((part, i) => {
-            currentBuild += (i === 0 ? part : '\\' + part);
-            if (i === parts.length - 1) {
-                html += `<span>${this._esc(part)}</span>`;
-            } else {
-                html += `<a href="#" onclick="App._fetchTeraBoxPath('${this._esc(currentBuild.replace(/\\/g, '\\\\'))}'); return false;">${this._esc(part)}</a> / `;
-            }
+        let build = fullPath.startsWith('/') ? '/' : '';
+
+        const crumbs = parts.map((part, i) => {
+            build += part + (i < parts.length - 1 ? sep : '');
+            // "T:" alone means "current directory on T", so keep the trailing separator
+            const target = /^[A-Za-z]:[\\/]?$/.test(build) ? build.slice(0, 2) + sep : build.replace(/(.)[\\/]$/, '$1');
+            return i === parts.length - 1
+                ? `<span class="crumb-current">${this._esc(part)}</span>`
+                : `<span class="crumb-item" data-path="${this._esc(target)}">${this._esc(part)}</span><span class="crumb-sep">›</span>`;
         });
-        
-        bc.innerHTML = html;
+        bc.innerHTML = crumbs.join('');
+        bc.querySelectorAll('.crumb-item').forEach(el =>
+            el.addEventListener('click', () => this._fetchTeraBoxPath(el.dataset.path))
+        );
     },
 
-    _renderTeraBoxList(items, currentPath) {
+    _renderTeraBoxList(items) {
         const list = document.getElementById('folder-list');
-        
+        this._pendingTeraBox = null;
+
         if (!items || items.length === 0) {
-            list.innerHTML = '<div class="empty-state">Thư mục trống</div>';
+            list.innerHTML = '<div class="folder-empty">Thư mục trống</div>';
             return;
         }
 
-        let html = '';
-        items.forEach(item => {
-            const icon = item.is_dir ? '📁' : '📄';
-            // Selection sets a global variable and highlights, double-click navigates
-            const action = item.is_dir ? `ondblclick="App._fetchTeraBoxPath('${this._esc(item.path.replace(/\\/g, '\\\\'))}')"` : '';
-            html += `
-                <div class="folder-item" onclick="App._selectTeraBoxItem(this, '${this._esc(item.path.replace(/\\/g, '\\\\'))}', '${this._esc(item.name)}')" ${action}>
-                    <span class="folder-item-icon">${icon}</span>
-                    <span class="folder-item-name">${this._esc(item.name)}</span>
-                </div>
-            `;
+        list.innerHTML = items.map((item, i) => `
+            <div class="folder-item" data-idx="${i}">
+                <span class="folder-icon">${item.is_dir ? '📁' : '📄'}</span>
+                <span class="folder-name">${this._esc(item.name)}</span>
+            </div>`).join('');
+
+        // click selects, double-click opens a folder
+        list.querySelectorAll('.folder-item').forEach(el => {
+            const item = items[el.dataset.idx];
+            el.addEventListener('click', () => {
+                list.querySelectorAll('.folder-item').forEach(e => e.classList.remove('selected'));
+                el.classList.add('selected');
+                this._pendingTeraBox = item;
+            });
+            if (item.is_dir) el.addEventListener('dblclick', () => this._fetchTeraBoxPath(item.path));
         });
-        
-        list.innerHTML = html;
-        
-        // Override the select button logic while modal is open for TeraBox
-        const footerBtns = document.querySelector('.modal-footer');
-        // Save old html
-        if (!this._oldModalFooterHtml) this._oldModalFooterHtml = footerBtns.innerHTML;
-        
-        footerBtns.innerHTML = `
-            <button class="btn btn-ghost" onclick="App.closeTeraBoxBrowser()">Hủy</button>
-            <button class="btn btn-primary" onclick="App.confirmTeraBoxSelection()">✓ Chọn mục này</button>
-        `;
-    },
-
-    _selectTeraBoxItem(el, path, name) {
-        document.querySelectorAll('.folder-item').forEach(e => e.classList.remove('selected'));
-        el.classList.add('selected');
-        this.teraboxSelectedPath = path;
-        this.teraboxSelectedName = name;
-    },
-
-    closeTeraBoxBrowser() {
-        const modal = document.getElementById('folder-modal');
-        modal.style.display = 'none';
-        // restore footer
-        if (this._oldModalFooterHtml) {
-            document.querySelector('.modal-footer').innerHTML = this._oldModalFooterHtml;
-        }
     },
 
     confirmTeraBoxSelection() {
-        if (!this.teraboxSelectedPath) {
+        if (!this._pendingTeraBox) {
             this.showToast('Vui lòng chọn 1 file hoặc thư mục', 'warn');
             return;
         }
-        
-        document.getElementById('terabox-src-name').textContent = this.teraboxSelectedName;
-        this.closeTeraBoxBrowser();
+        this.teraboxSelectedPath = this._pendingTeraBox.path;
+        document.getElementById('terabox-src-name').textContent = this._pendingTeraBox.name;
+        this.closeFolderBrowser();
     },
 
     // ─── Destination Drive ──────────────────────────────────────────────────
@@ -1495,9 +1500,7 @@ Object.assign(App, {
             const data = await res.json();
             if (!data.ok) throw new Error(data.error);
 
-            this.state.cloneDestId   = data.folder.id;
-            this.state.cloneDestName = data.folder.name;
-            document.getElementById('terabox-dest-name').textContent = data.folder.name;
+            this._setCloneDest(data.folder.id, data.folder.name);
 
             hint.style.color = 'var(--success)';
             hint.innerHTML   = `✅ Đã tạo & chọn thư mục: <strong>${this._esc(data.folder.name)}</strong>`;
@@ -1516,6 +1519,7 @@ Object.assign(App, {
     // ─── Clone Engine ───────────────────────────────────────────────────────
     
     async startTeraBoxClone() {
+        if (this.state.teraboxRunning) return;
         if (!this.state.authenticated) {
             this.showToast('Vui lòng đăng nhập Google', 'error');
             return;
@@ -1540,7 +1544,7 @@ Object.assign(App, {
         logBox.innerHTML = '';
         this._logTeraBox('🚀 Đang khởi tạo upload job...', 'var(--subtext)');
         
-        this.state.cloneRunning = true;
+        this.state.teraboxRunning = true;
 
         try {
             const res = await fetch('/api/terabox/clone', {
@@ -1603,12 +1607,16 @@ Object.assign(App, {
         };
         
         source.onerror = () => {
-            // Reconnection happens automatically in SSE
+            // EventSource reconnects by itself unless the server rejected the job
+            if (source.readyState === EventSource.CLOSED) {
+                this._logTeraBox('❌ Mất kết nối với job upload', 'var(--error)');
+                this._finishTeraBoxClone(true);
+            }
         };
     },
 
     _finishTeraBoxClone(hasError = false) {
-        this.state.cloneRunning = false;
+        this.state.teraboxRunning = false;
         const btn    = document.getElementById('terabox-clone-btn');
         const cancel = document.getElementById('terabox-cancel-btn');
         
